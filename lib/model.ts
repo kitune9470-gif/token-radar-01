@@ -12,7 +12,10 @@
 //              winsorised into [0.005, 10] so one bad print cannot move it, then shrunk toward the
 //              global median with weight n / (n + 10) so a thin category borrows the market's
 //              average, then clamped into [0.02, 3.0]
-//   base       = tvl_usd x multiple
+//   band       the same TVL and factors re-priced at the category's p25 and p75 peer ratios,
+//              shrunk toward the global p25 and p75 with the same weight and clamped the same
+//              way: the middle half of what the sector's tokens actually trade at, carried on
+//              the dashboard's rows only (board.json keeps the v1 row shape)
 //   momentum   = 1 + clamp(change_7d, -50, 100) / 100 x 0.35      (a missing change reads 0)
 //   maturity   = 0.75 + 0.45 x min(age_days, 1460) / 1460         (an unknown age reads the
 //              snapshot's median age: time already run with no token is evidence, not a promise)
@@ -82,7 +85,7 @@ export const MODEL: ModelConstants = {
 };
 
 /** The model's version label: the dashboard names it and the board carries it. */
-export const MODEL_VERSION = 'radar-2';
+export const MODEL_VERSION = 'radar-3';
 
 /** How many live-token protocols the comparables view carries, by market cap. */
 export const LIVE_ROWS = 36;
@@ -96,6 +99,10 @@ export interface CategoryStat {
   peers: number;
   median_multiple: number;
   used_multiple: number;
+  /** The used (shrunk, clamped) p25 peer multiple: the low edge of the category's band. */
+  p25_multiple: number;
+  /** The used (shrunk, clamped) p75 peer multiple: the high edge of the category's band. */
+  p75_multiple: number;
 }
 
 /** One row of board.json: the ranked board's row. */
@@ -140,6 +147,10 @@ export interface RadarRow {
   tier: Tier;
   age_days: number | null;
   implied_value_usd: number;
+  /** The implied value re-priced at the category's p25 peer multiple: the band's low edge. */
+  implied_low_usd: number;
+  /** The implied value re-priced at the category's p75 peer multiple: the band's high edge. */
+  implied_high_usd: number;
   category_multiple: number;
   category_peers: number;
   momentum_multiplier: number;
@@ -202,6 +213,23 @@ function median(values: number[]): number {
   return x.length % 2 === 1 ? x[mid]! : (x[mid - 1]! + x[mid]!) / 2;
 }
 
+/**
+ * The q-quantile of a non-empty list by linear interpolation between the two nearest ranks
+ * (the type-7 rule): rank q x (n - 1) into the sorted list, split between its neighbours.
+ * 0 for an empty list. Deterministic: one sorted order, one arithmetic path.
+ */
+function quantile(values: number[], q: number): number {
+  if (values.length === 0) return 0;
+  const x = [...values].sort((a, b) => a - b);
+  if (x.length === 1) return x[0]!;
+  const pos = q * (x.length - 1);
+  const lo = Math.floor(pos);
+  const hi = Math.ceil(pos);
+  if (lo === hi) return x[lo]!;
+  const frac = pos - lo;
+  return x[lo]! * (1 - frac) + x[hi]! * frac;
+}
+
 /** A whole day count from `listedAt` to `asOf`, clamped at zero; null when either date is absent or bad. */
 export function ageDays(asOf: string, listedAt: string | null): number | null {
   if (listedAt === null) return null;
@@ -246,6 +274,10 @@ export function passesScreen(p: SnapshotProtocol): boolean {
 /** The model's evidence base: per-category multiples and the global one, from token-bearing protocols. */
 export interface MultipleTable {
   global: number;
+  /** The global p25 peer ratio, raw: the shrink target for every category's low band edge. */
+  global_low: number;
+  /** The global p75 peer ratio, raw: the shrink target for every category's high band edge. */
+  global_high: number;
   byCategory: Map<string, CategoryStat>;
 }
 
@@ -263,19 +295,34 @@ export function multipleTable(snapshot: Snapshot, model: ModelConstants = MODEL)
     else list.push(r);
   }
   const global = median(all);
+  const globalLow = quantile(all, 0.25);
+  const globalHigh = quantile(all, 0.75);
   const byCategory = new Map<string, CategoryStat>();
   for (const [category, ratios] of perCat) {
     const med = median(ratios);
     const w = ratios.length / (ratios.length + model.shrink_k);
     const used = clamp(w * med + (1 - w) * global, model.multiple_min, model.multiple_max);
-    byCategory.set(category, { category, peers: ratios.length, median_multiple: round4(med), used_multiple: round4(used) });
+    const low = clamp(w * quantile(ratios, 0.25) + (1 - w) * globalLow, model.multiple_min, model.multiple_max);
+    const high = clamp(w * quantile(ratios, 0.75) + (1 - w) * globalHigh, model.multiple_min, model.multiple_max);
+    byCategory.set(category, {
+      category,
+      peers: ratios.length,
+      median_multiple: round4(med),
+      used_multiple: round4(used),
+      p25_multiple: round4(low),
+      p75_multiple: round4(high),
+    });
   }
-  return { global: round4(global), byCategory };
+  return { global: round4(global), global_low: round4(globalLow), global_high: round4(globalHigh), byCategory };
 }
 
 /** The three adjustment factors and the implied value one protocol gets under `model`. */
 export interface Scored {
   implied: number;
+  /** The implied value at the category's p25 peer multiple: never above `implied`. */
+  impliedLow: number;
+  /** The implied value at the category's p75 peer multiple: never below `implied`. */
+  impliedHigh: number;
   multiple: number;
   peers: number;
   momentumMult: number;
@@ -303,6 +350,10 @@ export function score(
   const maturityMult = model.maturity_floor + (Math.min(Math.max(ageForModel, 0), model.maturity_days) / model.maturity_days) * model.maturity_range;
   const breadthMult = 1 + model.breadth_per_chain * Math.min(Math.max(p.chains.length - 1, 0), model.breadth_max_chains);
   const implied = Math.max(1, Math.round(p.tvl_usd * multiple * momentumMult * maturityMult * breadthMult));
+  const multipleLow = stat?.p25_multiple ?? table.global_low;
+  const multipleHigh = stat?.p75_multiple ?? table.global_high;
+  const impliedLow = Math.max(1, Math.round(p.tvl_usd * multipleLow * momentumMult * maturityMult * breadthMult));
+  const impliedHigh = Math.min(100_000_000_000_000, Math.max(1, Math.round(p.tvl_usd * multipleHigh * momentumMult * maturityMult * breadthMult)));
   const tvlBand = p.tvl_usd >= 1e9 ? 15 : p.tvl_usd >= 2.5e8 ? 12 : p.tvl_usd >= 5e7 ? 9 : p.tvl_usd >= 1e7 ? 6 : 3;
   const confidence = clamp(
     Math.round(40 + Math.min(30, peers * 3) + tvlBand + (p.change_7d !== null ? 8 : 0) + (p.listed_at !== null ? 7 : 0)),
@@ -310,7 +361,7 @@ export function score(
     98,
   );
   const confidenceLabel = confidence >= 75 ? 'high' : confidence >= 50 ? 'medium' : 'low';
-  return { implied, multiple, peers, momentumMult, maturityMult, breadthMult, confidence, confidenceLabel, age };
+  return { implied, impliedLow, impliedHigh, multiple, peers, momentumMult, maturityMult, breadthMult, confidence, confidenceLabel, age };
 }
 
 // ---------------------------------------------------------------- farm plans
@@ -532,9 +583,96 @@ export function riskNote(p: SnapshotProtocol, tier: Tier): string {
 
 const round1 = (n: number): number => Math.round(n * 10) / 10;
 
+/** A step that reads the snapshot's own momentum figure and sets the position's posture by it. */
+function momentumStep(p: SnapshotProtocol): FarmStep {
+  const g = p.change_7d;
+  if (g === null) {
+    return {
+      text: `The snapshot records no seven-day TVL change for ${p.name}, so there is no momentum signal to read: fund it at the standard size for its TVL tier and let the weekly cadence, not a trend, decide whether it ever earns a larger position.`,
+      cost: 'the standard position only, nothing added on a guess',
+      time: '5 minutes to note in the farm log',
+    };
+  }
+  const mag = Math.abs(round1(g));
+  if (g >= 25) {
+    return {
+      text: `${p.name}'s TVL grew ${mag}% in the snapshot's seven days, a strong run: open the position promptly rather than phasing it in over a month, because activity windows on fast-growing protocols are usually measured from the growth, and a late wallet joins a longer queue.`,
+      cost: 'the standard position, opened this week rather than staged',
+      time: 'inside the usual setup time',
+    };
+  }
+  if (g >= 3) {
+    return {
+      text: `${p.name}'s TVL grew ${mag}% over the snapshot's seven days: the protocol is expanding, so keep the weekly cadence tight and bring the second action in on schedule; growth phases are when qualifying windows are usually counted.`,
+      cost: 'nothing beyond the planned position',
+      time: '5 minutes, once',
+    };
+  }
+  if (g > -3) {
+    return {
+      text: `${p.name}'s TVL was nearly flat over the snapshot's seven days (${round1(g)}%): no momentum either way, so judge it on its product and its category, keep the standard size, and revisit the posture only if the trend breaks.`,
+      cost: 'nothing beyond the planned position',
+      time: '5 minutes, once',
+    };
+  }
+  if (g > -25) {
+    return {
+      text: `${p.name}'s TVL slipped ${mag}% in the snapshot's seven days: keep the position at the standard size and do not average down; a shrinking protocol can still launch, but it has not earned a larger share of the farm budget.`,
+      cost: 'the standard position only; no averaging down',
+      time: '5 minutes, once',
+    };
+  }
+  return {
+    text: `${p.name}'s TVL fell ${mag}% in the snapshot's seven days, a steep slide: open at half the standard size and stage any increase over a month, so a protocol in retreat cannot take a full position down with it.`,
+    cost: 'half the standard position to open',
+    time: '10 minutes, once',
+  };
+}
+
+/** A step that rotates the weekly action across three or more chains instead of repeating one. */
+function rotationStep(p: SnapshotProtocol): FarmStep {
+  const list = p.chains.join(', ');
+  return {
+    text: `Rotate the weekly action across ${p.name}'s chains — ${list} — one chain a week in turn, instead of repeating everything on ${p.chains[0]!}: multi-chain programs commonly count distinct chains per wallet, and the rotation costs little more than the single-chain version.`,
+    cost: 'a small gas balance left on each chain in turn',
+    time: '10 minutes a week',
+  };
+}
+
+/** A step that times the farm by how long the protocol has already run with no token. */
+function timingStep(p: SnapshotProtocol, age: number | null): FarmStep {
+  if (age === null) {
+    return {
+      text: `${p.name} has no listing date in the snapshot, so its clock is unreadable: treat the farm as open-ended, spend at the slow cadence, and re-check the listing record monthly — a date appearing is itself a signal worth catching.`,
+      cost: 'nothing beyond the slow cadence',
+      time: '5 minutes a month',
+    };
+  }
+  if (age < 180) {
+    return {
+      text: `Listed ${age} days ago, ${p.name} is young: a token, if one comes, is likely a long way off, so pace the spend — the cheap early cadence now, and the fuller position only if it is still growing in six months.`,
+      cost: 'the early cadence only; the fuller position deferred',
+      time: 'a calendar note six months out',
+    };
+  }
+  if (age < 730) {
+    return {
+      text: `${p.name} has run ${age} days with no token, long enough to prove a product and short enough that a launch is still a live question: the holding window in this plan is sized to that middle age, neither a sprinter's nor a marathoner's.`,
+      cost: 'the planned position, no more',
+      time: '5 minutes, once',
+    };
+  }
+  return {
+    text: `After ${age} days with no token, ${p.name} is a long-distance case: launches this late tend to reward unbroken history over recent size, so protect the streak — never let a week pass with no qualifying action, even a small one.`,
+    cost: 'one small action a week, protected',
+    time: '10 minutes a week',
+  };
+}
+
 /**
- * A protocol's farm plan: seven steps, each an action with a cost and a time, derived from the
- * protocol's own record (category playbook, chains, TVL, age) and never from a hand-written list.
+ * A protocol's farm plan: nine to eleven steps, each an action with a cost and a time, derived
+ * from the protocol's own record (category playbook, chains, TVL, age, 7-day momentum) and
+ * never from a hand-written list.
  */
 export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
   const chain = p.chains.length > 0 ? p.chains[0]! : 'its main chain';
@@ -558,6 +696,7 @@ export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
       time: `${hold} days`,
     },
   ];
+  steps.push(momentumStep(p));
   if (secondChain !== null) {
     steps.push({
       text: `Repeat the core action in small size on ${secondChain}, where ${p.name} also runs, so the wallet is active on two of its chains rather than one.`,
@@ -565,6 +704,8 @@ export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
       time: '15 minutes, once',
     });
   }
+  if (p.chains.length >= 3) steps.push(rotationStep(p));
+  steps.push(timingStep(p, age));
   steps.push(
     {
       text: `Watch ${p.name}'s own announcements and points page, and claim only through a link the protocol itself publishes; never pay a fee or sign a message to "unlock" a claim.`,
@@ -655,13 +796,15 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): {
   const live = liveRows(snapshot);
   const watch = new Set(snapshot.watchlist);
   const categories = [...table.byCategory.values()].sort((a, b) => b.peers - a.peers || (a.category < b.category ? -1 : 1));
+  const medianAge = Math.round(median(ages));
+  const scoredBySlug = new Map(boardProtocols(snapshot).map(({ protocol: p }) => [p.slug, score(p, snapshot.as_of, table, medianAge, model)]));
   const radar: RadarData = {
     as_of: snapshot.as_of,
     floor_usd: snapshot.floor_usd,
     model,
     model_version: MODEL_VERSION,
     global_multiple: table.global,
-    median_age_days: Math.round(median(ages)),
+    median_age_days: medianAge,
     universe_size: snapshot.protocols.length,
     watchlist_size: snapshot.watchlist.length,
     board_size: board.length,
@@ -670,6 +813,7 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): {
     categories,
     rows: board.map((r) => {
       const p = snapshot.protocols.find((x) => x.slug === r.slug)!;
+      const s = scoredBySlug.get(r.slug)!;
       return {
         rank: r.rank,
         slug: r.slug,
@@ -682,6 +826,8 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): {
         tier: r.tier,
         age_days: r.age_days,
         implied_value_usd: r.implied_value_usd,
+        implied_low_usd: s.impliedLow,
+        implied_high_usd: s.impliedHigh,
         category_multiple: r.model.category_multiple,
         category_peers: r.model.category_peers,
         momentum_multiplier: r.model.momentum_multiplier,

@@ -131,6 +131,19 @@
       )
     ));
 
+    var movers = DATA.rows.filter(function (r) { return r.change_7d !== null; })
+      .slice().sort(function (a, b) { return b.change_7d - a.change_7d || a.rank - b.rank; }).slice(0, 5);
+    if (movers.length > 0) {
+      frag.appendChild(el('div', { class: 'movers' },
+        el('span', { class: 'movers-lab', text: 'Top 7d movers' }),
+        movers.map(function (r) {
+          return el('a', { class: 'mover', href: '#/p/' + r.slug },
+            el('b', { text: r.name }),
+            el('span', { class: 'num pos', text: fmtPct(r.change_7d) }));
+        })
+      ));
+    }
+
     var categories = Array.from(new Set(DATA.rows.map(function (r) { return r.category || 'Uncategorised'; }))).sort();
     var chains = Array.from(new Set(DATA.rows.flatMap(function (r) { return r.chains || []; }))).sort();
     var search = el('input', { type: 'search', placeholder: 'Name, slug, category, chain', value: state.q, 'aria-label': 'Search the board' });
@@ -262,6 +275,7 @@
       el('div', { class: 'stats' },
         stat('TVL', fmtFull(row.tvl_usd)),
         stat('Implied value', fmtFull(row.implied_value_usd)),
+        stat('Implied range (peer band)', fmtUsd(row.implied_low_usd) + ' – ' + fmtUsd(row.implied_high_usd)),
         stat('7d TVL change', fmtPct(row.change_7d)),
         stat('Age with no token', fmtAge(row.age_days)),
         stat('Chains', String((row.chains || []).length)),
@@ -278,9 +292,10 @@
         eqRow('x', 'Momentum, 7d change ' + fmtPct(row.change_7d), fmtFactor(row.momentum_multiplier)),
         eqRow('x', 'Maturity, ' + fmtAge(row.age_days) + ' with no token', fmtFactor(row.maturity_multiplier)),
         eqRow('x', 'Breadth, ' + (row.chains || []).length + ' chain(s)', fmtFactor(row.breadth_multiplier)),
-        el('tr', { class: 'total' }, el('td', { class: 'op', text: '=' }), el('td', { text: 'Implied value' }), el('td', { class: 'val', text: fmtFull(row.implied_value_usd) }))
+        el('tr', { class: 'total' }, el('td', { class: 'op', text: '=' }), el('td', { text: 'Implied value' }), el('td', { class: 'val', text: fmtFull(row.implied_value_usd) })),
+        eqRow('', 'Range at the peer band (p25 to p75 multiples, same factors)', fmtFull(row.implied_low_usd) + ' – ' + fmtFull(row.implied_high_usd))
       ),
-      el('p', { class: 'note', text: 'The same function scores every row; the Method page states it in full. Intermediate products are rounded here for display; the board value is rounded once, at the end.' })
+      el('p', { class: 'note', text: 'The same function scores every row; the Method page states it in full. Intermediate products are rounded here for display; the board value is rounded once, at the end. The range is not a confidence interval: it re-prices this protocol\'s TVL at the multiples its category\'s tokens actually trade at, middle half of them, so its width is the peers\' disagreement, shown rather than hidden.' })
     ));
     frag.appendChild(grid);
     var grid2 = el('div', { class: 'grid' });
@@ -386,6 +401,7 @@
     );
     prose.appendChild(kv);
     prose.appendChild(el('p', { text: 'Confidence (0 to 100) is a data-quality score, never a probability: 40 points for being scored at all, up to 30 for the number of token peers that priced the category, up to 15 for the protocol\'s size, and the rest for the snapshot carrying its growth and its listing date. A low-confidence row is a row priced off thin evidence, and the board shows the score rather than hiding it.' }));
+    prose.appendChild(el('p', { text: 'Every row also carries a range. The headline value prices the protocol at its category\'s median peer multiple; the range re-prices the same TVL, with the same momentum, maturity and breadth factors, at the category\'s p25 and p75 peer multiples, each shrunk toward the global p25 and p75 with the same weight and clamped into the same [' + m.multiple_min + ', ' + m.multiple_max + ']. It is the middle half of what the sector\'s tokens actually trade at: a narrow range means the peers agree about the sector, a wide one means they do not, and either way the disagreement is printed next to the value instead of being averaged away.' }));
     prose.appendChild(el('h2', { text: 'The multiples, category by category' }));
     prose.appendChild(el('p', { class: 'muted', text: 'Every category the snapshot prices, with the peer count behind it. This table is computed from the snapshot at run time; nothing in it is typed by hand.' }));
     var catBody = el('tbody');
@@ -394,19 +410,21 @@
         el('td', { text: c.category }),
         el('td', { class: 'num', text: String(c.peers) }),
         el('td', { class: 'num', text: fmtMult(c.median_multiple) }),
-        el('td', { class: 'num', text: fmtMult(c.used_multiple) })
+        el('td', { class: 'num', text: fmtMult(c.used_multiple) }),
+        el('td', { class: 'num', text: fmtMult(c.p25_multiple) + ' – ' + fmtMult(c.p75_multiple) })
       ));
     });
     prose.appendChild(el('div', { class: 'scrollbox' },
       el('table', null,
         el('thead', null, el('tr', null,
           el('th', { text: 'Category' }), el('th', { class: 'num', text: 'Token peers' }),
-          el('th', { class: 'num', text: 'Raw median' }), el('th', { class: 'num', text: 'Used (shrunk)' }))),
+          el('th', { class: 'num', text: 'Raw median' }), el('th', { class: 'num', text: 'Used (shrunk)' }),
+          el('th', { class: 'num', text: 'Used band (p25–p75)' }))),
         catBody
       )
     ));
     prose.appendChild(el('h2', { text: 'Farm plans' }));
-    prose.appendChild(el('p', { text: 'Each row\'s plan is generated from a playbook for its category (a DEX gets swaps and liquidity, a lending market gets a supply and one conservative borrow loop, a perps venue gets a hedged pair) filled with the protocol\'s own facts: its name, its chains, a capital size scaled to its TVL, gas money priced by the class of its main chain, and a holding window scaled to its age. Every step states what it costs and how long it takes. The plans are the same strings board.json carries; this page formats them, it does not invent its own.' }));
+    prose.appendChild(el('p', { text: 'Each row\'s plan is generated from a playbook for its category (a DEX gets swaps and liquidity, a lending market gets a supply and one conservative borrow loop, a perps venue gets a hedged pair) filled with the protocol\'s own facts: its name, its chains, a capital size scaled to its TVL, gas money priced by the class of its main chain, and a holding window scaled to its age. Three further steps read the protocol itself rather than its category: one sets the posture from its own 7-day TVL momentum (growth is ridden, a steep slide is opened at half size), one rotates the weekly action across its chains when it runs on three or more, and one times the farm by how long it has already run with no token. Every step states what it costs and how long it takes. The plans are the same strings board.json carries; this page formats them, it does not invent its own.' }));
     prose.appendChild(el('h2', { text: 'Limits, stated plainly' }));
     var limits = el('ul');
     [
